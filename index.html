@@ -6095,7 +6095,8 @@ const HUD=(()=>{
       else label('Пока тихо',227,y+26,20,'#b4c8df')
       const prompt=send||shieldNow
       const title=shieldNow?'ПКМ · Щит!':posted?'На посту':selected?'Едет '+clock(left)+' с'
-        :U.solo?'Брум · авто':left?'В пути':route!=null?prep?'Перевести':'Ехать '+guardSeconds()+' с':send||!next?'ЛКМ · Отряд':'Отряд'
+        :U.solo?'Брум · авто':left?'В пути':send&&!prep?'ЛКМ · Отряд'
+        :route!=null?prep?'Перевести':'Ехать '+guardSeconds()+' с':send||!next?'ЛКМ · Отряд':'Отряд'
       g.save()
       if(fade)g.globalAlpha=hover||prompt ? .85 : .24
       slab(301,y+5,141,41,6,prompt?gold:selected?'#125574':hover?'#395f76':'#293950',prompt?cream:selected?cyan:'#7d9cb7',1.5)
@@ -8069,6 +8070,7 @@ function drawModes(g,S,U,{plate,label,button,glyph,area}){
 function createBrumPilot(F){
   const view={}
   const reaction=10/60
+  const manualGun='Пушка у тебя · держи левую кнопку'
   let look,gun,guard,gate,closeGate,signal,last,acquire
   function reset(){
     acquire=0
@@ -8138,7 +8140,7 @@ function createBrumPilot(F){
   function status(S,e){
     // Targets change faster than a child can read. Interrupt the line for
     // manual control or a ram, otherwise let the previous call finish.
-    if(gun>0)return report('Пушка у тебя',.3)
+    if(gun>0)return report(manualGun,.3)
     if(e?.armor)return report('Сбиваю броню')
     if(S.enemies.some(a=>a.armor))return report('Пометь таран пробелом')
     if(signal>0)return
@@ -8153,7 +8155,7 @@ function createBrumPilot(F){
     look-=dt;gun-=dt;guard-=dt;gate-=dt;signal-=dt
     if(input.shoot){
       gun=.3
-      report('Пушка у тебя',gun)
+      report(manualGun,gun)
       view.target=null
       last=null
     }
