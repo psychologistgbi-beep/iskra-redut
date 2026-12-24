@@ -321,7 +321,7 @@ const Fort = (() => {
   const raiders=[
     ['scout','Разведчик','Спринт гасит метка Берти'],
     ['shell','Панцирник','Сломай панцирь башней или стеной'],
-    ['medic','Доктор','Лечит толпу. Пометь его первым'],
+    ['medic','Доктор','Лечит толпу. Сблизься и пометь'],
     ['sapper','Сапёр','Крушит стены. Заморозь его'],
     ['banner','Знаменосец','Прикрывает от пушки. Сбей меткой'],
     ['skier','Лыжник','На льду ускоряется. Ставь турель'],
@@ -559,10 +559,22 @@ const Fort = (() => {
     if (S.gate.built) list.push(S.gate)
     return list
   }
+  // Keep receipts independent of urgent attack warnings. Never promise unused healing.
+  function result(S,kind,text,seconds=2.7) {
+    if (kind==='shop' && S.result) return
+    S.result={kind,text,until:S.t+seconds}
+  }
+  const siteLabels={gun:'Турель',arc:'Тесла',ice:'Лёд',wall:'Стена'}
+  const crateRepair=7
+  function deviceName(S,b) {
+    return b===S.hero?'Берти':b===S.dog?'Робопёс':b===S.gate?'Ворота':siteLabels[b.type]
+  }
   function heal(S,b,points) {
-    if (b.hp<=0 || b.hp===b.max) return
-    b.hp=Math.min(b.hp+points,b.max)
+    if (b.hp<=0 || b.hp===b.max) return 0
+    const gain=Math.min(points,b.max-b.hp)
+    b.hp+=gain
     effect(S,'heal',b.x,b.y-40,b.x,b.y-40,.56)
+    return gain
   }
   // Each defused charge reopens one slot. Filling it still takes a repair.
   function restoreHeart(S) {
@@ -645,6 +657,8 @@ const Fort = (() => {
   }
   function act(S,type,arg) {
     if (type==='retry' && S.phase==='lost') {
+      delete S.knockout
+      delete S.result
       Object.assign(S,clone(S.checkpoint))
       return true
     }
@@ -693,7 +707,11 @@ const Fort = (() => {
         break
       case 'repair': {
         const target=repairTarget(S)
-        if (!target) return notice(S,'Подойди к повреждённой постройке')
+        if (!target) {
+          if(!S.hero.hp)return false
+          if(S.hero.hp<S.hero.max)return notice(S,'Берти лечит ремкомплект справа')
+          return notice(S,'Подойди к повреждённой постройке')
+        }
         if (!buy(S,type)) return false
         heal(S,target,target.max)
         S.stats.repairs++
@@ -869,18 +887,37 @@ const Fort = (() => {
     e.y=a.y+ratio*(b.y-a.y)
     e.moving=amount>0
   }
+  const magnetImmune=e=>e.ram || e.type==='boss'
+  const nearMagnet=(S,e)=>e.hp>0 && distance(e,S.hero)<=magnetRange
   function magnetTargets(S) {
     if(S.phase!=='battle' || !S.hero.hp || S.hero.respawn)return []
-    return S.enemies.filter(e=>e.hp>0 && !e.ram && e.type!=='boss' && distance(e,S.hero)<=magnetRange)
+    return S.enemies.filter(e=>!magnetImmune(e) && nearMagnet(S,e))
   }
   function priorityEnemy(S) {
     return S.enemies.some(e=>e.hp && (e.type==='boss'||e.armor))
   }
+  const magnetHints={
+    empty:'Рядом нет целей для магнита',
+    ram:'Таран · пробел',boss:'Вожак · пробел',
+    blocked:'Таран · магнит не берёт'
+  }
+  function magnetMiss(S) {
+    const target=heroTarget(S)
+    if(target && magnetImmune(target) && nearMagnet(S,target))
+      return target.ram?magnetHints.ram:magnetHints.boss
+    // A charging or already marked ram may not accept another mark.
+    if(S.enemies.some(e=>e.ram && nearMagnet(S,e)))return magnetHints.blocked
+    return magnetHints.empty
+  }
   function magnet(S) {
     if(S.phase!=='battle' || !S.hero.hp || S.hero.respawn || S.magnetCd)return false
-    const caught=magnetTargets(S), hint='Подойди к группе зомби'
+    const caught=magnetTargets(S)
+    if(Object.values(magnetHints).includes(S.notice)){
+      S.notice=''
+      S.noticeLeft=0
+    }
     if(!caught.length) {
-      if(!S.notice && !priorityEnemy(S))notice(S,hint)
+      if(!S.notice)notice(S,magnetMiss(S))
       return false
     }
     S.magnetCd=magnetDelay(S)
@@ -888,8 +925,8 @@ const Fort = (() => {
     S.magnets.caught+=caught.length
     const {x,y}=S.hero
     effect(S,'magnet',x,y,x,y,.55)
-    if((!S.notice || S.notice===hint) && !priorityEnemy(S))
-      notice(S,'Брум, цель для залпа! ×'+caught.length,true)
+    if(!S.notice && !priorityEnemy(S))
+      notice(S,'Брум, залп! Целей '+caught.length,true)
     for(const e of caught)e.magnet=magnetTime
     return true
   }
@@ -991,7 +1028,10 @@ const Fort = (() => {
       S.shopCd=decay(S.shopCd,dt)
       if (!S.shopCd) {
         const damaged=structures(S).filter(b=>b.hp<b.max).sort((a,b)=>a.hp/a.max-b.hp/b.max)
-        if (damaged.length) heal(S,damaged[0],2)
+        if (damaged.length) {
+          const b=damaged[0],gain=heal(S,b,2)
+          if(gain) result(S,'shop','Авторемонт  ·  '+deviceName(S,b)+' +'+gain,1.7)
+        }
         S.shopCd=4
       }
     }
@@ -1003,9 +1043,17 @@ const Fort = (() => {
       S.dog={...actor(bay,9),inside:true,exiting:true,blocked:!S.gate.open}
       notice(S,S.dog.blocked?'Открой ворота для робопса!':'Робопёс спешит к Берти!')
     } else {
-      for (const b of [...structures(S),S.hero,S.dog]) if (b) heal(S,b,7)
+      const gains=[]
+      for (const b of [S.hero,S.dog,...structures(S)]) {
+        if(!b)continue
+        const gain=heal(S,b,crateRepair)
+        if(gain)gains.push(deviceName(S,b)+' +'+gain)
+      }
       const repaired=restoreHeart(S)
-      notice(S,!repaired && S.charges.locked?'Груз прибыл. Сердце пока заперто!':'Груз прибыл. Форт и команда подлатаны!')
+      if(repaired)gains.splice(1,0,'+1 ♥')
+      const summary=gains.slice(0,2).join('  ·  ')+(gains.length>2?'  и ещё '+(gains.length-2):'')
+      result(S,'crate',summary?'Ремкомплект  ·  '+summary:'Ремкомплект  ·  чинить нечего',3.8)
+      notice(S,!repaired && S.charges.locked?'Груз прибыл. Сердце пока заперто!':summary?'Ремонт завершён':'Повреждений нет')
     }
     S.order=null
   }
@@ -1018,6 +1066,7 @@ const Fort = (() => {
     e.hit=.11
     if (e.hp) return
     if(e.loot){S.parts+=e.loot;notice(S,'Деталь вернулась!')}
+    if(e.type==='boss')result(S,'boss','Вожак повержен!',3)
     S.kills++
     if (S.kills%partsEvery===0) S.parts++
     Object.assign(effect(S,'fall',e.x,e.y,e.x,e.y,.3),{kind:e.type,face:e.face})
@@ -1036,10 +1085,18 @@ const Fort = (() => {
   const heroMarked=(S,e)=>e.mark>0&&e.heroMarkUntil>S.elapsed
   // First fort with Brum on autopilot: allow a less precise approach to a ram.
   const markRange=S=>S.solo&&!S.difficulty?215:linkRange
+  // Keep tracking while the blaster reloads. Preview and shot sample the
+  // same priorities at the current positions, without locking a target.
+  function heroTarget(S) {
+    const h=S.hero
+    if(S.phase!=='battle' || !h.hp || h.respawn)return null
+    return S.enemies.find(e=>e.hp && e.armor && (!e.charging || S.shield) &&
+      distance(h,e)<=markRange(S) && e.mark<.5) || nearest(S,h,395)
+  }
   function heroFire(S) {
     const h=S.hero
-    if (h.cd || !h.hp) return
-    const e=S.enemies.find(a=>a.armor && (!a.charging || S.shield) && distance(h,a)<=markRange(S) && a.mark<.5) || nearest(S,h,395)
+    if (h.cd) return
+    const e=heroTarget(S)
     if (!e) return
     h.face=Math.sign(e.x-h.x)||h.face
     h.aimFace=h.face
@@ -1182,7 +1239,7 @@ const Fort = (() => {
     }
     const hits=S.magnets.assists-before
     if(hits && (S.magnetCall || !S.notice) && !priorityEnemy(S))
-      notice(S,'Вместе попали! ×'+hits)
+      notice(S,'Магнит + пушка · целей '+hits)
   }
 
   function detonate(S,e) {
@@ -1280,6 +1337,7 @@ const Fort = (() => {
     if (b===S.hero || b===S.dog) b.hit=.4
     if (b.hp) return
     if (b===S.hero) {
+      S.knockout=e.ram?'Таран':e.raider?raiders.find(v=>v.id===e.raider)?.name:({zombie:'Зомби',drill:'Бурильщик',boss:'Вожак',skater:'Скейтер',shield:'Щитоносец'})[e.type]
       b.respawn=4
       b.moving=false
       notice(S,'Берти вернётся через 4 с')
@@ -1373,7 +1431,7 @@ const Fort = (() => {
     S.wave++
     S.parts+=2
     if (S.wave!==4) {
-      restoreHeart(S)
+      if(restoreHeart(S))result(S,'heart','Передышка  ·  форту +1 ♥',3.6)
       for (const b of structures(S)) heal(S,b,2)
       if (S.dog) heal(S,S.dog,3)
     }
@@ -1383,6 +1441,7 @@ const Fort = (() => {
   function step(S,dt,I={}) {
     if (S.phase==='won' || S.phase==='lost') return
     S.t+=dt
+    if(S.result&&S.result.until<=S.t)delete S.result
     S.noticeLeft=decay(S.noticeLeft,dt)
     if (!S.noticeLeft) S.notice=''
     for (const fx of S.fx) fx.life=decay(fx.life,dt)
@@ -1433,10 +1492,10 @@ const Fort = (() => {
     if(S.hearts)advanceMission(S,dt)
     if (!S.hearts || !S.remaining) finish(S)
   }
-  return {partsEvery,linkRange,markRange,burstRadius,windupTime,create,act,step,forecast,incoming,brief,lureTime,shutterTime,shutterPeriod,shutterX,field,sites,paths,cannon,door,costs,ranges,refund,maxLevel,
+  return {deviceName,crateRepair,partsEvery,linkRange,markRange,burstRadius,windupTime,create,act,step,forecast,incoming,brief,lureTime,shutterTime,shutterPeriod,shutterX,field,sites,paths,cannon,door,costs,ranges,refund,maxLevel,
     modules,magnetDelay,shieldDelay,shieldDuration,drumRange,drumming,hastened,shotRadius,
     guardTime,guardPeriod,guardWall,guardPost,salvos,coverBy,shieldTime,mineDamage,mineSource,hallWarning,
-    heroMarked,magnetRange,magnetPeriod,magnetTargets,repairRange,repairTarget,shieldPeriod,gunPeriod,blastRadius,inBlast}
+    heroTarget,heroMarked,magnetRange,magnetPeriod,magnetTargets,repairRange,repairTarget,shieldPeriod,gunPeriod,blastRadius,inBlast}
 })()
 if (typeof module!=="undefined") module.exports=Fort
 
@@ -4013,7 +4072,7 @@ const paintScene = (() => {
     flare(17,-31,7+4*cos(t*17),white)
     g.restore()
   }
-  function magneticField(S,targets) {
+  function magneticField(S) {
     const r=Fort.magnetRange
     g.save(); g.translate(S.hero.x,S.hero.y)
     const rim=g.createRadialGradient(0,0,r-54,0,0,r)
@@ -4023,14 +4082,29 @@ const paintScene = (() => {
     oval(0,0,r,r,null,'#472278a8',6)
     oval(0,0,r,r,null,'#e9cdff',2.5)
     g.restore()
+  }
+  function magneticBolts(targets) {
     for(const e of targets){
-      g.save(); g.translate(e.x,e.y+6)
-      sides(()=>{
-        g.translate(30+3*sin(t*6),0)
-        shape('M6 -12 L-8 -2 L-1 1 L-9 10 L9 -1 L2 -4 Z',violet,ink,2.5)
-      })
+      g.save(); g.translate(e.x,e.y+5)
+      const bolt='M-2 -12 L-12 3 H-3 L-7 13 L12 -4 H3 L9 -12Z'
+      shape(bolt,violet,ink,5)
+      shape(bolt,null,'#f7e6ff',1.6)
       g.restore()
     }
+  }
+  function enemyTop(e) {
+    const crest=e.type==='boss'?26:e.drum?37:e.raider?25:e.ram?8:0
+    return e.y-(heights[e.type]+crest)*enemyScale(e.type,e.y)-(e.stun>0?19:0)
+  }
+  // The yellow space bar follows only Bertie's next target. Red locks may
+  // remain on several other enemies for Brum's follow-up shot.
+  function blasterSight(e,bar) {
+    const offset=e.armor&&(e.fuse||e.windup)?12:-4
+    const x=e.x+(e.type==='boss'&&e.y<255?-42:0)
+    g.save();g.translate(min(x,1649),max(117,bar?bar-14:enemyTop(e)+offset))
+    shape('M-17 -20 H17 V-10 L0 3 L-17 -10Z',gold,ink,3.5)
+    shape('M-9 -14 V-10 H9 V-14',null,ink,3)
+    g.restore()
   }
   function magneticPulse(f,u) {
     g.save(); g.translate(f.x,f.y); g.globalAlpha=cap((1-u)*4)
@@ -4131,7 +4205,7 @@ const paintScene = (() => {
     shape('M34 -116 L70 -110 L80 -94 L71 -63 L39 -57Z',steel(-116,60))
     shape('M59 -107 L74 -98 L69 -82 L57 -87Z',brass(-105,21),ink,2)
   }
-  function chiefArmor() {
+  function chiefCrown() {
     const enamel=fade(-154,36,'#ff7762','#d71c29','#751731')
     // Crenellated hard hat, badge and a riveted shoulder plate.
     shape('M-33 -124 L-44 -156 L-20 -144 L-5 -170 L10 -146 L32 -155 L25 -119Z',brass(-169,54))
@@ -4140,6 +4214,8 @@ const paintScene = (() => {
     shape('M-6 -140 L2 -131 L-6 -122 L-13 -131Z',ice,ink,2)
     oval(-31,-131,15,15,brass(-145,30),ink,3)
     oval(-31,-131,10,10,fade(-140,18,'#fff7b2','#ff5d25','#891534'),ink)
+  }
+  function chiefArmor() {
     shape('M21 -77 Q22 -108 50 -108 L65 -121 L68 -101 Q79 -96 78 -79 L63 -69 L40 -84Z',fade(-109,36,'#ff7552','#cb2226','#63152c'))
     shape('M21 -77 Q45 -95 63 -78 L77 -84 L77 -76 L64 -66 Q45 -84 26 -71Z',brass(-84,19),ink,2.5)
     shape('M30 -92 Q37 -103 52 -102',null,'#ffc487',3)
@@ -4148,7 +4224,7 @@ const paintScene = (() => {
     rect(-30,-73,19,21,4,'#ff6428',ink,2.5)
     for (const x of [-25,-18]) line(x,-68,x,-58,'#ffef86',3)
   }
-  function ramArmor() {
+  function ramHelmet() {
     const enamel=fade(-119,35,'#ffd78c','#ff7b13','#c5380a')
     // Raised brow, ribbed drill collar and a large, flared shoulder.
     shape('M-35 -90 Q-36 -114 -6 -116 Q25 -119 25 -89Z',enamel)
@@ -4158,6 +4234,9 @@ const paintScene = (() => {
     oval(-24,-103,13,13,steel(-115,24),ink,2.6)
     oval(-24,-103,9,9,'#ff471a',ink,2)
     line(-28,-104,-25,-107,white,2.5)
+  }
+  function ramArmor() {
+    ramHelmet()
     shape('M-20 -56 H-1 L6 -48 V-28 L0 -22 H-19 Q-11 -38 -20 -56Z',
       fade(-55,32,'#ffbe43','#ff6612','#cb3608'))
     vents(-11,-43,3)
@@ -4245,13 +4324,16 @@ const paintScene = (() => {
     }
     g.restore()
   }
-  function opponent(type,frame,h,hit,marked) {
+  function opponent(type,frame,h,hit,marked,falling=false) {
     if (type==='boss') {
       part('chief-pack',7,-165,98,138,chiefPack)
       sprite('drill',h,hit)
       part('chief-armor',-50,-176,134,138,chiefArmor)
-      glow(-31,-131,25,'#ff6323',.75+.16*sin(t*7))
-      flare(-34,-134,8,white,t)
+      if(!falling){
+        part('chief-crown',-50,-176,96,70,chiefCrown)
+        glow(-31,-131,25,'#ff6323',.75+.16*sin(t*7))
+        flare(-34,-134,8,white,t)
+      }
       return
     }
     sprite(frame,h,hit)
@@ -4346,6 +4428,12 @@ const paintScene = (() => {
     if(a.raider)drawRaider(g,a.raider,t,!a.mark&&!a.magnet&&!a.stun&&(a.raider!=='shell'||a.shell))
     if(a.drum)drummer(Fort.drumming(a))
     if(a.armor)ramPlate(a.mark,pulse,a.fuse>0)
+    else if(a.ram){
+      // Keep the orange helmet after the plate breaks. The bare drill
+      // next to it still wears yellow and can be pulled by the magnet.
+      part('ram-helmet',-42,-124,76,44,ramHelmet)
+      shape('M-5 -117 L3 -110 L-3 -105 L6 -97',null,ink,3)
+    }
     if (a.slow>0) {
       for(let i=0;i<3;i++) {
         const u=(t*.9+i/3)%1
@@ -4651,21 +4739,23 @@ const paintScene = (() => {
     rect(x+2,y-h/2+1.7,(w-4)*cap(a.hp/a.max),h-3.4,2,fill,null)
   }
   function labels(S,layout,ready,pointer) {
+    const target=Fort.heroTarget(S)
+    let targetBar
     // At the bend a bar above a unit can cross the face of the one behind it.
     // Prefer the same unit's feet there. Keep the centre of its marker clear.
     for (const e of S.enemies) {
       if (e.hp>=e.max && e.type!=='boss') continue
       const h=heights[e.type], scale=enemyScale(e.type,e.y)
       const width=h*.73*max(.8,scale)
-      const crest=e.type==='boss'?26:e.drum?37:e.raider?25:e.armor?8:0
-      const above=e.y-(h+crest)*scale-13-(e.stun>0?19:0)
+      const above=enemyTop(e)-13
       const below=e.y+(e.mark?34:20)+(e.armor && e.windup>0?23:0)
       const overAlly=(a,y,h)=>a?.hp && Math.abs(a.x-e.x)<width/2+h*.42 && y>a.y-h-9 && y<a.y-5
       const crowded=y=>overAlly(S.hero,y,100)||overAlly(S.dog,y,78)||S.enemies.some(a=>{
         const size=heights[a.type]
         return a!==e && Math.abs(a.x-e.x)<(size+width)*.43 && y>a.y-size-4 && y<a.y-10
       })
-      const y=above<102 || (crowded(above)&&!crowded(below)) ? below : above
+      const y=above<(e===target?132:102) || (crowded(above)&&!crowded(below)) ? below : above
+      if(e===target && y===above)targetBar=y
       health(e,y,width,false)
     }
     for(const e of S.enemies)if(e.armor && e.windup>0)chargeGauge(S,e)
@@ -4680,6 +4770,7 @@ const paintScene = (() => {
     if (h.hp) heroTag(S,h,ready,pointer)
     else if (h.respawn>0) tag(layout.medical[0],layout.medical[1]-79,true)
     for(const e of S.enemies)if(e.fuse>0)fuseClock(S,e)
+    if(target)blasterSight(target,targetBar)
   }
 
   // Brum's crawler echoes his headset and the generator's lightning crest.
@@ -5143,6 +5234,29 @@ const paintScene = (() => {
     }
     g.restore()
   }
+  function chiefHit(e) {
+    const k=cap(e.hit/.11),scale=enemyScale(e.type,e.y)
+    g.save(); g.translate(e.x+e.face*17*scale,e.y-62*scale)
+    g.scale(scale,scale);g.globalAlpha=cap(1.5*k)
+    glow(0,0,51,'#ffa717',.95)
+    flare(0,0,40*k,white,.37)
+    for(let i=0;i<6;i++){
+      g.rotate(turn/6)
+      const r=16+27*(1-k)
+      line(r,0,r+14,0,'#bf4b0e',6)
+      line(r,0,r+14,0,'#fff291',3)
+    }
+    g.restore()
+  }
+  function fallingCrown(f,u) {
+    const scale=enemyScale(f.kind,f.y)
+    g.save();g.globalAlpha=cap((1-u)*3)
+    const rise=f.y>285?109:28
+    g.translate(f.x-124*f.face*u,f.y-(140+rise*sin(PI*u)-111*u*u)*scale)
+    g.scale(-f.face*scale,scale);g.rotate(2.7*u);g.translate(0,140)
+    part('chief-crown',-50,-176,96,70,chiefCrown)
+    g.restore()
+  }
   function behindUnits(S,f) {
     if(f.type==='hero' && S.modules?.blaster && Math.abs(f.tx-S.hero.x)<85)return true
     if (f.scatter || f.he) return true
@@ -5179,11 +5293,13 @@ const paintScene = (() => {
       if(moduleId){moduleShot(S,f,moduleId,k);continue}
       g.save()
       if (f.type==='fall') {
+        const chief=f.kind==='boss'
+        if(chief)fallingCrown(f,u)
         g.globalAlpha=k*k
         g.translate(f.x-24*f.face*u,f.y-36*sin(u*PI))
         const scale=enemyScale(f.kind,f.y)
         g.scale(-f.face*scale,scale); g.rotate(.65*u)
-        opponent(f.kind,f.kind,heights[f.kind],k,false)
+        opponent(f.kind,f.kind,heights[f.kind],k,false,chief)
       } else if (f.type==='heal') {
         glow(f.tx,f.ty,65,'#70ff5d',k*.67)
         g.globalAlpha=sin(u*PI)
@@ -5312,7 +5428,7 @@ const paintScene = (() => {
     drawLayer(theme.ground,S,layout)
     if(S.mission&&!victory)missionProps(S)
     const ready=S.phase==='battle' && S.magnetCd===0 ? Fort.magnetTargets(S) : []
-    if(ready.length)magneticField(S,ready)
+    if(ready.length)magneticField(S)
     if(S.phase==='battle'){ramWarning(S); approach(S)}
     if (!S.inside) S.sites.forEach((p,i)=>{if(i||S.difficulty)pad(p,i)})
     if (!S.inside && S.phase==='prep') tracks(S)
@@ -5357,7 +5473,11 @@ const paintScene = (() => {
       oval(sight.x,sight.y,4.5,4.5,white,coil,3)
       g.restore()
     }
-    effects(S); cannonContact(S); shutterClock(S); labels(S,layout,ready.length,I)
+    effects(S)
+    const chief=S.enemies.find(e=>e.type==='boss' && e.hit>0 && e.hp)
+    if(chief)chiefHit(chief)
+    cannonContact(S); shutterClock(S); magneticBolts(ready)
+    labels(S,layout,ready.length,I)
     g.restore()
   }
   paintScene.missionBox=missionBox
@@ -5671,7 +5791,8 @@ const HUD=(()=>{
         :art.redoubt?routeName(0)+'  '+d.counts[0]+'     '+routeName(1)+'  '+d.counts[1]:d.tip
       if(lit)paintScene.flame(g,715,60,25)
       label(forecast,lit?736:705,60,ram?21:19,lit?fire:ram?amber:cyan,'left',lit?410:437)
-      button('start',1175,13,204,68,'В БОЙ!  ↵','gold',U.coach?.mouse?'':'Начать волну  ·  Enter',30)
+      const building=U.gift&&!U.solo&&U.site!==null
+      button('start',1175,13,204,68,building?'В бой · ЛКМ':'В БОЙ!  ↵','gold',building?'Начать волну мышью':U.coach?.mouse?'':'Начать волну  ·  Enter',30)
       return
     }
     const soon=Fort.incoming(S),boss=soon.find(e=>e.type==='boss')
@@ -5887,11 +6008,14 @@ const HUD=(()=>{
   function orders(){
     const b=S.gate.built,open=S.gate.open,hold=S.dog?.blocked
     orderTile('gate',16,809,252,b?(open?'Закрыть ворота':'Открыть ворота'):'Ворота',b?(hold?'Выпусти пса!':'Прочность '+S.gate.hp+'/'+S.gate.max):Fort.costs.gate,gateHint(),hold)
-    orderTile('shop',16,871,252,'Мастерская',S.shop?'Работает':3,'Каждые 4 с чинит самую слабую постройку',S.shop)
-    const delivery=k=>S.order?.type===k?'Через '+Math.ceil(S.order.left)+' с':Fort.costs[k]
+    orderTile('shop',16,871,252,'Авторемонт',S.shop?'+2 каждые 4 с':Fort.costs.shop,'Каждые 4 с чинит самую слабую постройку',S.shop)
+    const delivery=k=>S.order?.type!==k?Fort.costs[k]:S.phase==='prep'?'В начале боя':'Через '+Math.ceil(S.order.left)+' с'
     orderTile('dog',1432,747,221,'Робопёс',S.dog?(hold?'Ждёт у ворот':'С Берти'):delivery('dog'),'Через 3 с выйдет к Берти, если ворота открыты',!!S.dog)
     const blocked=S.charges?.locked&&S.hearts>=4-S.charges.locked
-    orderTile('crate',1432,809,221,'Ремкомплект',delivery('crate'),blocked?'Починит роботов. Сердце пока заперто':S.hearts>=4?'Через 2 с починит роботов и постройки':'Через 2 с вернёт сердце и починит роботов')
+    const missing=S.hero.hp?Math.min(Fort.crateRepair??7,S.hero.max-S.hero.hp):0
+    const repair='Ремкомплект'
+    const recovery=missing?'Ремкомплект · Берти +'+missing+' и ремонт базы через 2 с':''
+    orderTile('crate',1432,809,221,repair,delivery('crate'),recovery|| (blocked?'Починит роботов. Сердце пока заперто':S.hearts>=4?'Через 2 с починит роботов и постройки':'Через 2 с вернёт сердце и починит роботов'))
     const cd=Math.ceil(S.shieldCd)
     const shield=S.shield?'Включён · '+Math.ceil(S.shield)+' с':cd?'Ещё '+cd+' с':U.solo?'Брум · авто':'Правая кнопка'
     const repairTip=blocked?'Щит чинит постройки. Сердце пока заперто'
@@ -5948,8 +6072,8 @@ const HUD=(()=>{
       const info=U.solo?'Брум сам водит отряд и ставит щит'
         :left?'Пока отряд в пути, сменить дорогу нельзя'
         :posted?'Отряд сбивает мины и прикрывает Берти до развилки'
-        :prep?'Нажми левой на эту строку. Отряд сам собьёт мину'
-        :'Сменить дорогу за '+guardSeconds()+' с. В пути отряд не прикрывает'
+        :prep?'Отряд один. До боя меняет пост сразу'
+        :'Один отряд. Переезд '+guardSeconds()+' с без прикрытия'
       const hover=area('guard'+i,16,y,432,51,info)
       // A click on the highlighted shield must not move the squad off its post.
       if(shieldNow)area('shield',301,y+5,141,41,'Щит на обе дороги! Нажми здесь или правой кнопкой по полю')
@@ -5971,7 +6095,7 @@ const HUD=(()=>{
       else label('Пока тихо',227,y+26,20,'#b4c8df')
       const prompt=send||shieldNow
       const title=shieldNow?'ПКМ · Щит!':posted?'На посту':selected?'Едет '+clock(left)+' с'
-        :U.solo?'Брум · авто':left?'В пути':send||!next?'ЛКМ · Отряд':'Отряд'
+        :U.solo?'Брум · авто':left?'В пути':route!=null?prep?'Перевести':'Ехать '+guardSeconds()+' с':send||!next?'ЛКМ · Отряд':'Отряд'
       g.save()
       if(fade)g.globalAlpha=hover||prompt ? .85 : .24
       slab(301,y+5,141,41,6,prompt?gold:selected?'#125574':hover?'#395f76':'#293950',prompt?cream:selected?cyan:'#7d9cb7',1.5)
@@ -6107,7 +6231,7 @@ const HUD=(()=>{
     const waiting=cart&&waitingForBertie(p)
     const rolling=cart&&battle&&p.running&&!waiting
     const onward=cart&&action&&p.progress>0
-    const text=done?'✓ '+(cart?'У печи':'На связи'):onward?'Дальше':action?(cart?'Пуск':'В эфир'):
+    const text=done?'✓ '+(cart?'У печи':'На связи'):onward?'Дальше':action?(cart?'Пуск':'Включить'):
       waiting?'Берти, сюда!':rolling?Math.floor(100*p.progress)+'% пути':name
     const color=done||rolling?green:action?cyan:gold
     const {x,y,w,h}=paintScene.missionBox(S,p,action,I)
@@ -6284,7 +6408,7 @@ const HUD=(()=>{
       const magnet=sec?'Магнит '+sec+' с':'Магнит'
       if(battle){
         // Allow for two-digit groups without running into the cooldown.
-        label('Рядом '+count,right,883,20,count>=2&&ready?violet:cream,'right',81)
+        label('Целей '+count,right,883,20,count>=2&&ready?violet:cream,'right',81)
         if(!compact)label(magnet,pos,883,20,violet,'left',right-pos-89)
         else if(sec)label(magnet,right,915,20,violet,'right',111)
       }else if(!slim)label(magnet,right,883,20,cream,'right',right-pos)
@@ -6346,7 +6470,7 @@ const HUD=(()=>{
       const pending=m.points.findIndex(p=>!p.ready)
       const ready=m.points.findIndex(p=>p.ready&&!p.on)
       const a=pending<0?'Антенны готовы! Брум, включай!':(prep?'В бою постой':'Постой')+' 0,8 с у антенны '+(pending+1)
-      const b=ready<0?'Прикрой Берти до команды «В эфир»':(prep?'В бою нажми':'Нажми')+' «В эфир» у антенны '+(ready+1)
+      const b=ready<0?'Прикрой Берти до сигнала антенны':(prep?'В бою нажми':'Нажми')+' «Включить» у антенны '+(ready+1)
       return {a,b,click:ready>=0,move:pending>=0}
     }
     const waiting=waitingForBertie(m)
@@ -6391,7 +6515,8 @@ const HUD=(()=>{
       tone=call.charge?fire:amber
     }else if(boss){
       const escort=S.hero.hp&&!S.magnetCd&&Fort.magnetTargets(S).length>0
-      a=!S.hero.hp?'Берти возвращается в бой':escort?'Стяни свиту магнитом!':'Подойди к вожаку и держи пробел'
+      const onBoss=Fort.heroTarget?.(S)?.type==='boss'
+      a=!S.hero.hp?'Берти возвращается в бой':escort?'Стяни свиту магнитом!':onBoss?'Вожак на мушке! Держи пробел':'К вожаку! Пробел по ближней цели'
       b='Бей по вожаку в первую очередь!'
       keyId=!S.hero.hp?null:escort?'magnet':'mark'
       mouseId='fire';tone=amber
@@ -6419,19 +6544,25 @@ const HUD=(()=>{
     }
     if(prep&&S.parts<Fort.costs.wall){
       if(!a)a='Детали придут в бою'
-      if(!b)b='Готовы? Нажмите Enter'
+      if(!b)b=U.gift&&!U.solo&&U.site!==null?'Закрой стройку или жми «В бой»':'Готовы? Нажмите Enter'
     }
     if(!a&&prep)a=S.difficulty?'У молотка 1–3 стройка · 4 Тесла':'У молотка 1 стена · 2 лёд · 3 турель'
-    const together=!prep&&S.notice?.startsWith('Вместе попали!')
+    const together=!prep&&S.notice?.startsWith('Магнит + пушка')
     if(!a&&together)a='Залп попал! Ищи следующую группу'
     if(!a&&caught&&S.hero.hp)a='Группа в мишени! Прикрой форт'
-    if(!a)a=!S.hero.hp?'Берти скоро вернётся':!S.magnetCd&&Fort.magnetTargets(S).length>=2?'Рядом группа! E — стяни для залпа':'Ближе к врагу! Держи пробел для метки'
+    if(!a)a=!S.hero.hp?'Берти скоро вернётся':!S.magnetCd&&Fort.magnetTargets(S).length>=2?'Рядом группа! E — стяни для залпа':Fort.heroTarget?.(S)?'Пробел · огонь и метка по цели':'Подойди ближе. Пробел · огонь и метка'
     if(!b&&prep)b='Левой по молотку или по башне'
     if(!b&&together)b='Попали вместе! Перенеси огонь'
     if(!b)b=S.enemies.some(e=>e.hp&&e.mark)?'Левой по метке · урон ×2':
       S.enemies.length?'Левой по врагу. Метка удвоит урон':'Следи за дорогами'
     const hover=tip===unlockTip||tip&&!heldFire&&!tone&&!caught&&!coach?.rest&&mouseId!=='guard'&&mouseId!=='shield'
     if(mouseId==='guard'&&(mouse?.wait||mouse?.target==='guard'+S.guard.route))mouseId=null
+    if(S.hero.respawn){
+      a=(S.knockout||'Враг')+' выбил Берти · возврат через '+Math.ceil(S.hero.respawn)+' с'
+      keyId=null
+    }else if(!prep&&!call&&!boss&&!keyId&&S.enemies.some(e=>e.raider==='medic'&&e.hp&&!e.mark)){
+      a='Ближе к доктору · держи пробел'
+    }
     teamStrip(true,281,w,keyId,a,tone)
     const atGate=gateFocus()
     teamStrip(false,291+w,w,atGate&&hover?'gate':mouseId,hover?tip:b,tone||(caught?violet:null),hover)
@@ -6479,7 +6610,7 @@ const HUD=(()=>{
       ['gate','Ворота','Закрой путь врагам, открой для пса'],
       ['dog','Робопёс','Вызови напарника для Берти'],
       ['crate','Ремкомплект','Почини роботов и постройки'],
-      ['shop','Мастерская','Сама чинит постройки каждые 4 секунды'],
+      ['shop','Авторемонт','Сама чинит постройки каждые 4 секунды'],
       ['upgrade','Усиление','Со 2-й волны выбери бонус до боя'],
       ['guard','Отряд со 2-й',U.solo?'Брум сам отправит отряд к минам':'Левой на таймер мины слева вверху'],
       ['lure','Приманка','На волнах 2 и 3 уведи врагов на другой путь'],
@@ -6511,7 +6642,7 @@ const HUD=(()=>{
       if(done.includes(id))label('✓',177,y,25,'#91ee96')
       label(text,198,y,23,i===1?violet:i===2?amber:i>=5?cyan:cream,'left',606)
     })
-    label(U.gift?'M   Модули    •    U   Усилить рядом за 2 детали до боя    •    V   Разведка    •    Esc   Вернуться':'V   Разведка      •      Enter или Esc   Вернуться      •      ✓   Уже получилось',835,752,22,'#c9d9ed','center',1310)
+    label(U.gift?'M   Модули    •    U   Усилить рядом за 2 детали до боя    •    V   Разведка    •    Enter или Esc   Вернуться':'V   Разведка      •      Enter или Esc   Вернуться      •      ✓   Уже получилось',835,752,22,'#c9d9ed','center',1310)
     if(U.gift){
       button('resume',164,794,228,68,'Вернуться  ·  Esc','gold','',24)
       button('showFilm',403,794,225,68,'Как играть','blue','',25)
@@ -6538,7 +6669,73 @@ const HUD=(()=>{
       return
     }
   }
+  // Confirm a teammate's action without consuming the warning or either input lane.
+  function receipt(){
+    const order=U.orderNote
+    const note=S.result?.kind==='shop'&&order ? order : S.result||order
+    if(!note||note.until<=S.t||U.site!==null)return
+    const {text,kind}=note
+    const cost=note.cost?34:0
+    const tint=note.key||kind==='boss'?gold:kind==='crate'||kind==='heart'||kind==='shop'?green:cyan
+    g.save()
+    g.font='900 24px "Trebuchet MS",Arial,sans-serif'
+    const width=Math.min(588,g.measureText(text).width+cost+48),h=45
+    const clear=(x,y)=>!buttons.some(b=>x<b.x+b.w+4&&b.x<x+width+4&&y<b.y+b.h+4&&b.y<y+h+4)
+      &&![S.hero,S.dog,...S.enemies].some(a=>a?.hp&&x<a.x+57&&x+width>a.x-57&&y<a.y+12&&y+h>a.y-130)
+    const options=[[846,804],[1131,804],[568,804],[846,751],[846,212]]
+    const seat=options.find(([cx,y])=>clear(cx-width/2,y))
+    if(!seat){g.restore();return}
+    const [cx,y]=seat,x=cx-width/2
+    g.globalAlpha=Math.min(1,(note.until-S.t)*4)
+    slab(x,y,width,h,8,'#0b1b2eee',tint,2)
+    slab(x+5,y+6,5,h-12,2,tint,null,0)
+    label(text,cx-cost/2+3,y+23,24,tint,'center',width-cost-20)
+    if(cost)gear(x+width-25,y+22,.74)
+    g.restore()
+    return {x,y,w:width,h}
+  }
+  function previewOrders(){
+    if(S.phase==='prep'&&U.site===null&&S.parts>=Fort.costs.wall&&S.hero.hp){
+      const distance=p=>Math.hypot(S.hero.x-p.x,S.hero.y-p.y)
+      let site=-1,range=210
+      S.sites.forEach((p,i)=>{
+        const d=distance(p)
+        if(!S.towers[i]&&d<=range){site=i;range=d}
+      })
+      if(site>=0)paintScene.wallPreview?.(g,S,site)
+    }
+    if(!S.inside||S.phase!=='battle'||S.lureCd||U.site!==null)return
+    const hovered=buttons.find(b=>/^lure[01]$/.test(b.id)&&hot(b))
+    const cue=U.coach?.enabled&&U.coach.mouse
+    const id=hovered?.id||(cue?.id==='shutter'&&cue.target)
+    if(!id)return
+    const y=Fort.field(S).paths[+id.at(-1)][0].y
+    g.save();g.translate(Fort.shutterX,y)
+    g.setLineDash([12,8])
+    g.beginPath();g.moveTo(0,-54);g.lineTo(0,54)
+    g.strokeStyle=ink;g.lineWidth=9;g.stroke()
+    g.strokeStyle=cyan;g.lineWidth=5;g.stroke()
+    for(const side of [-1,1])glyph(side===1?'M-12 59 L0 46 L12 59Z':'M-12 -59 L0 -46 L12 -59Z',0,0,cyan)
+    g.restore()
+  }
+
   function reticle(){
+    if(U.solo&&S.phase==='battle'&&!heldFire&&!I.shoot){
+      const aim=S.enemies.find(e=>e.id===U.pilot?.target&&e.hp>0)
+      if(aim&&U.site===null){
+        // Blue brackets follow the automatic gun. A manual shot hands it back to the pointer.
+        g.save()
+        g.translate(aim.x,aim.y-(aim.type==='boss'?66:42))
+        g.beginPath()
+        for(const side of [-1,1]){
+          g.moveTo(30*side,-12);g.lineTo(38*side,-12);g.lineTo(38*side,12);g.lineTo(30*side,12)
+        }
+        g.strokeStyle=ink;g.lineWidth=7;g.stroke()
+        g.strokeStyle=cyan;g.lineWidth=3;g.stroke()
+        g.restore()
+      }
+      return
+    }
     if(!aiming())return
     const x=I.aimX,y=I.aimY
     g.save();g.translate(x,y)
@@ -6619,10 +6816,10 @@ const HUD=(()=>{
     const hover=area('again',1108,y,430,923-y)
     plate(1108,y,430,923-y,'gold',hover)
     const center=(923+y)/2
-    const modes=['Доступен реванш!','Доступен штурм!','Открыты все сложности!']
+    const modes=['Доступен «Полюс»!','Открыто «Горнило»!','Открыты все три форта!']
     label(modes[level],1323,center-39,24,ink)
     label('Выбрать налёт  ·  Enter',1323,center,31,ink,'center',393)
-    const hint=['Тараны с горящим зарядом','Больше зарядов, меньше времени','Выберите любую сложность']
+    const hint=['Включите обе антенны','Проведите вагонетку','Выберите любой форт']
     label(hint[level],1323,center+40,22,ink,'center',392)
   }
   function lossCause(){
@@ -6714,7 +6911,11 @@ const HUD=(()=>{
         }
         if(!S.mission?.overtime)posts()
         teamDeck()
-        if(U.gift)fieldTips(g,S,U,buttons,{label,slab,area,ink,cream,gold,cyan})
+        if(U.gift){
+          previewOrders()
+          const note=receipt()
+          fieldTips(g,S,U,note?[...buttons,note]:buttons,{label,slab,area,ink,cream,gold,cyan})
+        }
         reticle()
         g.restore()
         return
@@ -6784,20 +6985,37 @@ function RedoubtCoach(F,saved,save){
     previous.volley=s.magnets.assists;previous.ram=s.stats.pairs
   }
   const danger=s=>s.enemies.some(e=>e.target||e.charging||e.windup&&e.windup<1.5||e.left<220)
-  const damaged=s=>s.hearts<4||[s.hero,s.dog,s.gate,...s.towers].some(a=>a?.hp&&a.hp<a.max)
+  const hurt=b=>b?.hp>0&&b.hp<b.max
+  const heartOpen=s=>s.hearts<4-s.charges.locked
+  function repairs(s){
+    // The kit heals everyone. Name one beneficiary, in delivery order.
+    const b=[s.hero,s.dog,...s.towers,s.gate].find(hurt)
+    if(b){
+      const label=F.deviceName(s,b)+' '+b.hp+'/'+b.max
+      const amount=Math.min(F.crateRepair,b.max-b.hp)
+      return {...cue('crate',label+' · ремонт +'+amount,'crate'),pin:label+' +'+amount}
+    }
+    if(heartOpen(s))return {...cue('crate','Ремкомплект вернёт форту сердце','crate'),pin:'Форту +1 сердце'}
+  }
+  function repair(s){
+    if(!s.parts||!newTo('repair'))return
+    const b=F.repairTarget(s)
+    if(b)return cue('repair',F.deviceName(s,b)+' '+b.hp+'/'+b.max+' · B чинит за 1')
+  }
   function success(s,type,key){
     if(type==='start'){counters(s);c.impacts=[]}
     else if(type==='build')finish(key?'keyBuild':'mouseBuild')
     else if(type==='gate'){if(s.gate.open&&s.dog?.inside)finish('gate')}
     else if(type==='shield'){if(danger(s))finish(type)}
-    else if(type==='crate'){if(damaged(s))finish(type)}
+    else if(type==='crate'){if(repairs(s))finish(type)}
     else if(type==='lure'){if(!s.inside)finish(type)}
     else if(type!=='guard'&&ids.includes(type))finish(type)
   }
 
   const cue=(id,text,target)=>({id,text,target})
-  function post(s,route){
+  function post(s,route,double=false){
     const road=(s.inside?['Верх','Низ']:s.difficulty===1?['Слева','Справа']:[s.difficulty===2?'Цех':'Лес','Шахта'])[route]
+    if(double)return {...cue('guard',road+(s.inside?' · две мины с потолка! Отряд сюда':' · две мины подряд! Отряд сюда'),'guard'+route),pin:'Две мины · отряд сюда'}
     return cue('guard',(s.inside?'Мины с потолка! Левой по «':'Отряд! Левой по «')+road+'» вверху слева','guard'+route)
   }
   const holdPost=text=>({id:'guard',text,wait:true})
@@ -6860,10 +7078,12 @@ function RedoubtCoach(F,saved,save){
       c.key=cue('keyBuild',!close?'К молотку! 1 — стена за '+wall:
         prices.length===1?'Нажми 1 — стена за '+wall+' детали':menu.join('  ·  '),target)
       if(close&&prices.length>1)c.key.prices=prices
-    }else if(s.parts&&newTo('repair')&&F.repairTarget(s))c.key=cue('repair','B — почини за 1 деталь')
+    }else c.key=repair(s)||null
 
-    if(!solo&&site===null&&s.wave>1&&s.upgrade&&s.guard.route===null&&newTo('guard')){
-      c.mouse=post(s,F.salvos(s)[0].route)
+    const plan=!solo&&site===null&&s.wave>1&&s.upgrade&&newTo('guard')?F.salvos(s):[]
+    const first=plan[0],double=first&&first.route===plan[1]?.route
+    if(first&&(s.guard.route===null||double&&s.guard.route!==first.route&&F.coverBy(s,first.route,first.inSec)==='hit')){
+      c.mouse=post(s,first.route,double)
     }else if(site!==null&&s.towers[site]){
       if(newTo('improve')&&budget>=2&&s.towers[site].level<F.maxLevel)
         c.mouse=cue('improve','Усиль постройку за 2 детали','improve')
@@ -6872,19 +7092,32 @@ function RedoubtCoach(F,saved,save){
       c.mouse=site===null?cue('mouseBuild','Левой кнопкой нажми на молоток','site'+pick.i)
         :cue('mouseBuild','Выбери постройку левой кнопкой',budget>=4?'gun':budget>=3?'ice':'wall')
     }else if(s.wave>1&&!s.upgrade&&newTo('upgrade'))c.mouse=cue('upgrade','Вверху выбери усиление на волну')
-    else if(newTo('dog')&&!s.order&&!s.dog&&budget>=3)c.mouse=cue('dog','Нажми «Робопёс» — позови бойца','dog')
-    else if(newTo('shop')&&!s.shop&&budget>=3)c.mouse=cue('shop','Мастерская сама чинит постройки','shop')
+    else if(newTo('dog')&&!s.order&&!s.dog&&budget>=F.costs.dog)c.mouse=cue('dog','Нажми «Робопёс» — позови бойца','dog')
+    else if(newTo('shop')&&!s.shop&&budget>=F.costs.shop)c.mouse=cue('shop','Авторемонт за '+F.costs.shop+' · раз в 4 с','shop')
     else if(newTo('improve')&&budget>=2){
       const n=s.towers.findIndex(b=>b&&b.level<F.maxLevel)
       if(n>=0)c.mouse=cue('improve','Нажми на постройку и усиль её','site'+n)
     }
   }
+  function shutter(s){
+    if(!newTo('shutter'))return
+    // Wait for a clear approach. Both lanes share a cooldown. A charged
+    // ram needs a team shot, and the shutter cannot defuse it.
+    const close=e=>e.hp&&!e.target&&!e.magnet&&!e.stun&&e.x>=F.shutterX+36&&
+      e.x<=F.shutterX+(e.armor?340:e.slow?165:240)
+    const ram=s.enemies.find(e=>e.hp&&e.armor)
+    if(ram){
+      if(ram.fuse||ram.mark||!close(ram))return
+    }else if(F.incoming(s).some(e=>(e.ram||e.type==='boss')&&e.inSec<=F.shutterTime))return
+    const e=ram||s.enemies.find(close)
+    if(!e)return
+    const text=(ram?'Таран! ':'')+(e.route?'Закрой нижний ход':'Закрой верхний ход')
+    return {...cue('shutter',text,'lure'+e.route),pin:ram?'Задержи таран':'Закрой ход'}
+  }
   function routes(s){
     if(s.wave<2||s.lureCd)return
-    if(s.inside){
-      const e=s.enemies.find(e=>e.x>=F.shutterX&&e.x<=F.shutterX+340)
-      if(e&&newTo('shutter'))return cue('shutter',e.route?'Закрой нижний ход на 5 с':'Закрой верхний ход на 5 с','lure'+e.route)
-    }else if(newTo('lure')&&s.parts>=F.costs.lure){
+    if(s.inside)return shutter(s)
+    if(newTo('lure')&&s.parts>=F.costs.lure){
       const n=F.forecast(s)
       if(n[0]+n[1])return n[0]>n[1]?cue('lure',s.difficulty===1?'Перемани новых врагов направо':'Перемани новых врагов в шахту','lure1')
         :cue('lure',s.difficulty===1?'Перемани новых врагов налево':s.difficulty===2?'Перемани новых врагов в цех':'Перемани новых врагов в лес','lure0')
@@ -6906,10 +7139,10 @@ function RedoubtCoach(F,saved,save){
     }
     if(enemies.some(e=>e.type==='boss'))return
     if(s.hero.hp){
-      if(enemies.length&&newTo('mark'))c.key=cue('mark','Подойди и зажми пробел для метки')
-      else if(newTo('repair')&&s.parts&&F.repairTarget(s))c.key=cue('repair','B — почини за 1 деталь')
-      else if(newTo('magnet')&&!s.magnetCd&&enemies.some(e=>!e.ram))
-        c.key=cue('magnet',F.magnetTargets(s).length?'E — стяни врагов для залпа':'Подбеги к группе и нажми E')
+      if(enemies.length&&newTo('mark'))c.key=cue('mark','Зажми пробел · бьёт и метит ближайшего')
+      else c.key=repair(s)||null
+      if(!c.key&&newTo('magnet')&&!s.magnetCd&&enemies.filter(e=>e.hp&&!e.ram).length>=2)
+        c.key=cue('magnet',F.magnetTargets(s).length>=2?'E — стяни группу для залпа':'Подбеги к группе и нажми E')
     }
     const defense=c.mine
     if(defense?.id==='shield')c.mouse=defense
@@ -6923,8 +7156,9 @@ function RedoubtCoach(F,saved,save){
     else{
       c.mouse=routes(s)||null
       if(c.mouse||s.order)return
-      if(newTo('crate')&&s.parts>=F.costs.crate&&damaged(s))c.mouse=cue('crate','Закажи ремкомплект за '+F.costs.crate+' детали','crate')
-      else if(newTo('dog')&&s.parts>=3&&!s.dog)c.mouse=cue('dog','Нажми «Робопёс» — позови бойца','dog')
+      if(newTo('crate')&&s.parts>=F.costs.crate)c.mouse=repairs(s)||null
+      if(!c.mouse&&newTo('dog')&&s.remaining>1&&s.parts>=F.costs.dog&&!s.dog)
+        c.mouse=cue('dog','Нажми «Робопёс» — позови бойца','dog')
     }
   }
   function show(s,u){
@@ -7768,9 +8002,9 @@ const locationArt=(()=>{
 function drawModes(g,S,U,{plate,label,button,glyph,area}){
   const gold='#ffcf4b',cyan='#79eeff',white='#fff3d1',muted='#b4cbdd',navy='#07182a'
   const points=[
-    {name:'Редут',mode:'Оборона',goal:'Защитите ядро «Искры»',gear:'Турель, лёд и стены',risk:'Тараны и обстрелы'},
-    {name:'Полюс',mode:'Реванш',goal:'Включите обе антенны',gear:'Открыта башня Тесла',risk:'Подрывники и барабаны'},
-    {name:'Горнило',mode:'Штурм',goal:'Проведите вагонетку к печи',gear:'Открыта картечь',risk:'Больше зарядов, короче фитили'}
+    {name:'Редут',mode:'В Редут',goal:'Защитите ядро «Искры»',gear:'Турель, лёд и стены',risk:'Тараны и обстрелы'},
+    {name:'Полюс',mode:'На Полюс',goal:'Включите обе антенны',gear:'Открыта башня Тесла',risk:'Подрывники и барабаны'},
+    {name:'Горнило',mode:'В Горнило',goal:'Проведите вагонетку к печи',gear:'Открыта картечь',risk:'Больше зарядов, короче фитили'}
   ]
   const arc=S.towers.some(b=>b?.type==='arc')
   const x=i=>352+483*i
@@ -8155,17 +8389,21 @@ function fieldTips(g,S,U,buttons,{label,slab,area,ink,cream,gold,cyan}){
       // Keep the pointer beside the actual control, never beside its neighbour.
       seats.length=0
       const x=p.edge==='right'?x0-w-21:x0+21
-      for(const offset of [0,-51,51])seats.push([x,Math.min(799,y0-h/2+offset)])
+      const offsets=p.row?[0]:[0,-51,51]
+      for(const offset of offsets)seats.push([x,Math.min(799,y0-h/2+offset)])
     }
     const at=seats.find(([x,y])=>vacant(x,y,w,h))
     if(!at)return
     const [x,y]=at,dx=x0-x-half,dy=y0-y-h/2
     const side=Math.abs(dx)>half&&Math.abs(dy)<h+35
-    const ax=side?x+half+Math.sign(dx)*half:Math.min(x+w-23,Math.max(x+23,x0))
-    const ay=side?y+h/2:y+(dy>0?h:0)
+    // The team strip leaves only a diagonal gap to the bottom two controls.
+    const corner=p.edge&&y0>850
+    const ax=corner?x+half+Math.sign(dx)*(half-3):
+      side?x+half+Math.sign(dx)*half:Math.min(x+w-23,Math.max(x+23,x0))
+    const ay=corner?y+h-4:side?y+h/2:y+(dy>0?h:0)
     const a=Math.atan2(y0-ay,x0-ax)
     g.save();g.translate(ax,ay);g.rotate(a)
-    g.beginPath();g.moveTo(-6,-14);g.lineTo(16,0);g.lineTo(-6,14);g.closePath()
+    g.beginPath();g.moveTo(-6,-14);g.lineTo(corner?34:16,0);g.lineTo(-6,14);g.closePath()
     g.lineWidth=6;g.strokeStyle=ink;g.stroke();g.fillStyle=color;g.fill();g.restore()
     const hover=action&&area(action,x,y,w,h,mouse?'Нажми здесь':'')
     slab(x-2,y-2,w+4,h+4,11,ink,ink,4)
@@ -8183,12 +8421,18 @@ function fieldTips(g,S,U,buttons,{label,slab,area,ink,cream,gold,cyan}){
     const b=button(id)
     if(b){
       const x=b.x+b.w/2,y=b.y+b.h/2
+      if(S.inside&&id.startsWith('lure'))
+        return pin({x:b.x+b.w,y,edge:'left',row:true},key,text,true,id)
       if(y>710){
         const right=x>835
-        return pin({x:right?b.x:b.x+b.w,y,edge:right?'right':'left'},key,text,true,id)
+        return pin({x:right?b.x:b.x+b.w,y:b.y>850?b.y+1:y,edge:right?'right':'left',row:true},key,text,true,id)
       }
       return pin({x,y},key,text,true,id)
     }
+  }
+  function repair(){
+    const b=Fort.repairTarget(S)
+    if(b)return pin(person(b),'B',Fort.deviceName(S,b)+' · ремонт за 1')
   }
   function builder(){
     const key=c.key
@@ -8197,8 +8441,7 @@ function fieldTips(g,S,U,buttons,{label,slab,area,ink,cream,gold,cyan}){
       if(key.id==='move'||dist(S.sites[i])>210)return pin(p,'WASD','К молотку')
       return pin(p,'1','Стена · '+Fort.costs.wall+' дет.')
     }
-    const repair=Fort.repairTarget(S)
-    if(repair&&key?.id==='repair')return pin(person(repair),'B','Починить · 1')
+    if(key?.id==='repair')return repair()
     if(fresh('improve')&&S.parts>=2){
       const b=S.towers.filter(b=>b&&b.level<Fort.maxLevel&&dist(b)<=210).sort((a,b)=>dist(a)-dist(b))[0]
       if(b)return pin(person(b),'U','Усилить · 2')
@@ -8211,26 +8454,19 @@ function fieldTips(g,S,U,buttons,{label,slab,area,ink,cream,gold,cyan}){
   function fighter(){
     if(!hero.hp)return
     const key=c.key?.id
-    const enemies=S.enemies.filter(e=>e.hp).sort((a,b)=>dist(a)-dist(b))
-    const ram=enemies.find(e=>e.armor&&(!e.charging||S.shield)&&!e.mark)
-    if(ram&&fresh('ram')){
-      const close=dist(ram)<=Fort.markRange(S)
-      return pin(person(ram),close?'Пробел':'WASD',close?'Поставь метку':'К тарану')
+    const target=Fort.heroTarget(S)
+    if(key==='ram'){
+      const ram=S.enemies.find(e=>e.hp&&e.armor)
+      if(ram)return pin(person(ram),target===ram?'Пробел':'WASD',target===ram?'Пометь таран':'К тарану')
     }
-    if(key==='mark'&&enemies.length){
-      const close=dist(enemies[0])<=395
-      return pin(person(hero),close?'Пробел':'WASD',close?'Зажми':'К врагу')
-    }
-    if(key==='repair'){
-      const target=Fort.repairTarget(S)
-      if(target)return pin(person(target),'B','Починить · 1')
-    }
-    if(fresh('magnet')&&!S.magnetCd&&Fort.magnetTargets(S).length>=2)
+    if(key==='mark')return pin(person(hero),target?'Пробел':'WASD',target?'Бьёт и метит':'К врагу')
+    if(key==='repair')return repair()
+    if(key==='magnet'&&Fort.magnetTargets(S).length>=2)
       return pin(person(hero),'E','Стяни группу')
   }
   function operator(){
     if(U.solo)return
-    const mine=c.mine
+    const mine=c.mine|| (c.mouse?.id==='guard'&&c.mouse.pin?c.mouse:null)
     if(mine?.id==='shield'){
       if(!S.defense.shield)pin({x:445,y:121+56*mine.route,edge:'left'},'Правая','Отбей мину',true,'shield')
       return
@@ -8238,7 +8474,7 @@ function fieldTips(g,S,U,buttons,{label,slab,area,ink,cream,gold,cyan}){
     if(mine?.id==='guard'&&mine.target){
       const road=Number(mine.target.at(-1))
       if(fresh('guard')&&S.guard.route!==road&&!S.guard.left)
-        pin({x:445,y:121+56*road,edge:'left'},'Левая','Отряд сюда',true,mine.target)
+        pin({x:445,y:121+56*road,edge:'left'},'Левая',mine.pin||'Отряд сюда',true,mine.target)
       return
     }
     const m=c.mouse
@@ -8255,8 +8491,8 @@ function fieldTips(g,S,U,buttons,{label,slab,area,ink,cream,gold,cyan}){
       if(e)pin(person(e),'Левая',m.id==='fire'?'По зомби':m.id==='volley'?'В мишень':'По метке',true)
       return
     }
-    const help={dog:'Вызови пса',gate:'Выпусти пса',shop:'Чинит башни',crate:'Закажи ремонт',shield:'Прикрой форт',shutter:'Закрой ход',lure:'Смани врагов'}
-    if(help[m.id])atControl(m.target,m.id==='shield'?'Правая':'Левая',help[m.id])
+    const help={dog:'Вызови пса',gate:'Выпусти пса',shop:'Чинит постройки',crate:'Закажи ремонт',shield:'Прикрой форт',shutter:'Закрой ход',lure:'Смани врагов'}
+    if(help[m.id])atControl(m.target,m.id==='shield'?'Правая':'Левая',m.pin||help[m.id])
   }
   if(S.phase==='prep')builder()
   else fighter()
@@ -9224,7 +9460,7 @@ function createGift(g,I,art,U,done,full){
       path('M755 45 L776 65 L755 85',null,ink,10)
       g.restore()
     }
-    mode('solo',467,'Играть одному','Ты за Берти. Брум сам стреляет и ставит щит.','1',1)
+    mode('solo',467,'Играть одному','Ты за Берти. Брум стреляет сам, мышью можно помочь.','1',1)
     mode('duo',628,'Играть вдвоём','Берти — клавиатура. Брум — мышь.','2',2)
     if(change)plate('back',835,821,397,76,'Вернуться   ·   Esc')
     else{
@@ -9233,7 +9469,9 @@ function createGift(g,I,art,U,done,full){
     }
     words(change?'Постройки и волна сохранятся':'F   Во весь экран     ·     H   Управление',835,904,24,'#c4dbea',840)
   }
+  let afterAward=false
   function launch(mode){
+    afterAward=screen==='salute'&&mode==='party'
     screen=mode;time=0;focus='';buttons=[];tipLeft=0
   }
   function chapter(n){
@@ -9258,8 +9496,11 @@ function createGift(g,I,art,U,done,full){
     if(change||seen[one?'solo':'duo'])return resume(one)
     play('start',one)
   }
+  // The award button overlaps replay/watch on the next screen. A simultaneous
+  // Enter and click must not restart the intro or choose solo for the pair.
+  const settling=()=>afterAward&&time<.32
   function press(id){
-    if(!id)return
+    if(!id || (settling()&&(id==='watch'||id==='birthday')))return
     if(id==='fullGift')return full()
     if(inMovie()){
       if(id==='honour'){launch('salute');movie.start(true)}
@@ -9311,7 +9552,7 @@ function createGift(g,I,art,U,done,full){
       if(code==='Digit1'||code==='Numpad1')return press('solo')
       if(code==='Digit2'||code==='Numpad2')return press('duo')
       if(/^Arrow|^Tab/.test(code))focus=focus==='solo'?'duo':'solo'
-      if(enter)press(focus||'solo')
+      if(enter&&(!settling()||focus))press(focus||'solo')
     }else if(screen==='tutorial'){
       if(code==='Space')press('play')
       if(code==='ArrowLeft')press('prev')
@@ -9372,6 +9613,10 @@ function createGift(g,I,art,U,done,full){
     }
     paintScene(g,s,input,images,U.style)
     HUD.paint(g,s,input,demo,images,false)
+    // No live wave controls in the film. Keep its combat forecast visible.
+    const leftEdge=s.phase==='prep'?1169:1386
+    box(leftEdge,9,1660-leftEdge,76,10,ink,sky,3)
+    words(paused?'ПАУЗА':s.phase==='prep'?'ПОКАЗ  ·  Смотри за меткой':'ПОКАЗ',leftEdge+(1660-leftEdge)/2,47,25,sky,1635-leftEdge)
     const {x,y}=f.focus
     const pulse=reduce?1:sin(elapsed*5)
     const color=index===1||!f.mouse?gold:sky
@@ -9517,6 +9762,7 @@ const equipmentStamps={
 function drawEquipment(g,S,U,{plate,label,button,star,glyph,area,slab,partner,grad,art}){
   const cream='#fff1ce',gold='#ffd15a',cyan='#72edff',ink='#161422',pale='#c7d9ee',mint='#95ffbd'
   const current=U.gearPage===1?1:0
+  const mouse=U.gearOwner!=='keyboard',keys=U.gearOwner!=='mouse'
   const pair=(role,page)=>Fort.modules[role].slice(page*2,page*2+2)
   const available=m=>m.stars<=S.stars
   const fresh=m=>available(m)&&m.stars>(U.gearSeenStars??U.seenStars)
@@ -9525,7 +9771,7 @@ function drawEquipment(g,S,U,{plate,label,button,star,glyph,area,slab,partner,gr
   function tab(page,x,title){
     const items=equipmentSlots.flatMap(slot=>pair(slot.role,page))
     const unlocked=items.filter(available).length,news=items.filter(fresh).length
-    const on=current===page,hover=area('gear'+page,x,51,375,65)
+    const on=current===page,hover=mouse&&area('gear'+page,x,51,375,65)
     plate(x,51,375,65,on?'blue':'',hover)
     if(on)slab(x+16,110,343,5,2,cyan,null,0)
     const arrow=x+(page?341:34)
@@ -9590,7 +9836,7 @@ function drawEquipment(g,S,U,{plate,label,button,star,glyph,area,slab,partner,gr
   function option(m,role,x,y,n,tone){
     const w=358,h=143
     const selected=m.id===S.modules?.[role],open=available(m)
-    const hover=open&&area('equip-'+role+'-'+m.id,x,y,w,h)
+    const hover=mouse&&open&&area('equip-'+role+'-'+m.id,x,y,w,h)
     const edge=selected?tone:hover?cream:open?'#6485a1':'#42556e'
     const base=selected?(tone===gold?'#67481d':'#145262'):hover?'#355574':open?'#233d57':'#17273b'
     slab(x,y+4,w,h,11,'#060f20',ink,2)
@@ -9603,9 +9849,12 @@ function drawEquipment(g,S,U,{plate,label,button,star,glyph,area,slab,partner,gr
       star(x+32,y+118)
       label('Нужно '+m.stars,x+60,y+119,23,gold,'left')
     }else{
-      slab(x+16,y+103,32,29,5,selected?tone:'#101d30',edge,1.5)
-      label(n,x+32,y+119,23,selected?ink:cream)
-      label(selected?(hover?'Снять':'Установлено'):'Установить',x+61,y+119,24,selected?tone:pale,'left')
+      if(keys){
+        slab(x+16,y+103,32,29,5,selected?tone:'#101d30',edge,1.5)
+        label(n,x+32,y+119,23,selected?ink:cream)
+      }
+      const action=selected?(hover?'ПКМ — снять':'Установлено'):'Установить'
+      label(action,x+(keys?61:15),y+119,24,selected?tone:pale,'left')
       if(selected)glyph(tick,x+326,y+119,tone)
       else if(fresh(m))label('Новое',x+341,y+119,22,mint,'right')
     }
@@ -9616,10 +9865,17 @@ function drawEquipment(g,S,U,{plate,label,button,star,glyph,area,slab,partner,gr
     pair(role,current).forEach((m,j)=>option(m,role,x+376*j,y+26,1+2*i+j,tone))
   })
   slab(74,792,1522,2,1,'#476780',null,0)
-  label('1–8 или щелчок — поставить модуль. Ещё раз — снять.',75,827,26,cream,'left',1040)
+  const controls=U.solo?'1–8 или ЛКМ — поставить. Shift + цифра или ПКМ — снять.':
+    keys?'Берти  ·  1–8 — поставить. Shift + цифра — снять.':'Брум  ·  ЛКМ — поставить. ПКМ — снять.'
+  const space=U.solo?1040:815
+  label(controls,75,827,26,U.solo?cream:keys?gold:cyan,'left',space)
   const info=U.practice?'Проба карты. Выбор действует только здесь.':!U.storage?'Браузер не сохраняет прогресс. Модули доступны до закрытия.':'Один модуль на каждую часть. За волну +1 звезда. Звёзды не тратятся.'
-  label(info,75,869,24,U.storage?pale:gold,'left',1040)
-  button('resume',1210,809,384,77,'К форту   ·   M','gold','',29)
+  const blocked=U.gearBlocked&&U.storage&&!U.solo
+  const handoff=keys?'Сейчас выбирает Берти. Tab — передать Бруму.':'Сейчас выбирает Брум. Tab — передать Берти.'
+  label(blocked?handoff:info,75,869,24,blocked||!U.storage?gold:pale,'left',space)
+  if(!U.solo)button('gearSwitch',913,809,366,77,keys?'Передать Бруму  ·  Tab':'Передать Берти  ·  Tab','blue','',26)
+  const back=U.solo?1210:1300
+  button('resume',back,809,1594-back,77,'К форту   ·   M','gold','',29)
 }
 
 ;
@@ -9941,21 +10197,70 @@ const drawRaider = (() => {
       if(typeof id==='string')Fort.act(S,'equip',{role,id})
     }
   }
-  function equip(role,id){
+  function openEquipment(owner){
+    backFromEquipment=null
+    if(!gift||U.overlay||S.phase!=='prep')return
+    U.gearBlocked=false
+    U.gearOwner=U.solo?'both':owner
+    U.gearPage=0;U.gearSeenStars=U.seenStars
+    U.seenStars=S.stars
+    save()
+    modal('equipment')
+  }
+  function handOverEquipment(){
+    if(U.solo)return
+    U.gearBlocked=false
+    U.gearOwner=U.gearOwner==='keyboard'?'mouse':'keyboard'
+    fx('pop')
+  }
+  function gearPage(page){
+    U.gearPage=page
+    fx('pop')
+  }
+  function equip(role,id,remove){
     if(U.overlay!=='equipment'||!Fort.modules[role]?.some(item=>item.id===id))return
-    const next=S.modules?.[role]===id?null:id
-    if(Fort.act(S,'equip',{role,id:next})){
+    // A repeated install does nothing. Removal targets only the named module.
+    const selected=S.modules?.[role]===id
+    if(selected!==remove)return
+    if(Fort.act(S,'equip',{role,id:remove?null:id})){
       save()
       fx('pop')
     }
   }
-  function equipmentKey(code){
-    if(['Escape','Enter','KeyM','KeyP'].includes(code))return modal('')
-    if(code==='ArrowLeft'||code==='ArrowRight')return click(code==='ArrowLeft'?'gear0':'gear1')
-    if(!/^Digit[1-8]$/.test(code))return
+  // An Enter/M and a click on the same Back button can arrive in either order.
+  // Only protect its former bounds, leaving the rest of the field interactive.
+  let backFromEquipment=null
+  function backToField(by){
+    const b=HUD.buttons.find(b=>b.id==='resume')
+    if(!U.solo&&b)backFromEquipment={...b,by,until:S.t+.28}
+    modal('')
+  }
+  function priorBackButton(){
+    const b=backFromEquipment
+    return b&&b.by==='keyboard'&&S.t<b.until&&I.aimX>=b.x&&I.aimX<b.x+b.w&&I.aimY>=b.y&&I.aimY<b.y+b.h
+  }
+  function equipmentKey(code,shift){
+    if(['Escape','Enter','KeyM','KeyP'].includes(code))return backToField('keyboard')
+    if(code==='Tab')return handOverEquipment()
+    if(!/^(Digit[1-8]|ArrowLeft|ArrowRight)$/.test(code))return
+    U.gearBlocked=U.gearOwner==='mouse'
+    if(U.gearBlocked)return
+    if(code==='ArrowLeft'||code==='ArrowRight')return gearPage(code==='ArrowLeft'?0:1)
+    // Only slot digits remain after the page controls.
     const i=Number(code.at(-1))-1
     const role=equipmentSlots[Math.floor(i/2)].role
-    equip(role,Fort.modules[role][(U.gearPage||0)*2+i%2].id)
+    equip(role,Fort.modules[role][U.gearPage*2+i%2].id,shift)
+  }
+  function equipmentClick(id,right){
+    if(!right&&id==='resume')return backToField('mouse')
+    if(!right&&id==='gearSwitch')return handOverEquipment()
+    U.gearBlocked=U.gearOwner==='keyboard'
+    if(U.gearBlocked)return
+    if(!right&&(id==='gear0'||id==='gear1'))return gearPage(+id.at(-1))
+    if(id.startsWith('equip-')){
+      const [,role,item]=id.split('-')
+      equip(role,item,right)
+    }
   }
   function askForLevel(required){
     U.mustChoose=required
@@ -9997,6 +10302,8 @@ const drawRaider = (() => {
     syncSolo()
     pilot?.reset()
     if(coach)selectLevel()
+    delete U.orderNote
+    backFromEquipment=null
     U.launched=false;bankTime=0;chooseField()
     if(coach&&U.maxDifficulty)askForLevel(true)
     else modal('')
@@ -10022,16 +10329,33 @@ const drawRaider = (() => {
     }
     coach?.show(S,U)
     paintScene(g,S,I,art,U.style);HUD.paint(g,S,I,U,art,mouseDown)
-    canvas.style.cursor=HUD.aiming()?'none':HUD.hit(I.aimX,I.aimY)?'pointer':'default'
+    canvas.style.cursor=HUD.aiming()&&(!U.solo||mouseDown)?'none':HUD.hit(I.aimX,I.aimY)?'pointer':'default'
   }
   function flash(msg){
     if(S.magnetCall)S.magnetCall=false
     S.notice=msg;S.noticeLeft=2.3
   }
+  function confirmOrder(type,arg,key,parts){
+    if(!U.gift)return
+    if(type==='start'||type==='retry'){delete U.orderNote;backFromEquipment=null;return}
+    const titles={gun:'Турель',ice:'Лёд',wall:'Стена',arc:'Тесла'}
+    const b=S.towers[arg?.site??arg]
+    const label=type==='build'?titles[arg.kind]:type==='improve'?titles[b.type]+' · ур. '+b.level:
+      type==='remove'?'Разбор':type==='shop'?'Авторемонт каждые 4 с':
+      type==='dog'?'Робопёс вызван':type==='repair'?'Ремонт постройки':
+      type==='shield'?'Щит на обе дороги':
+      type==='guard'?(S.guard.left?'Приказ отряду принят':'Отряд на посту'):null
+    if(!label)return
+    const delta=S.parts-parts
+    const amount=delta?'  '+(delta>0?'+':'−')+Math.abs(delta):''
+    const role=key?'Берти':'Брум'
+    U.orderNote={kind:type,key,text:role+'  ·  '+label+amount,cost:!!delta,until:S.t+2.4}
+  }
   function action(type,arg,key=false){
-    const prior=S.notice
+    const prior=S.notice,parts=S.parts
     const ok=Fort.act(S,type,arg)
     if(ok){
+      confirmOrder(type,arg,key,parts)
       if(U.solo)pilot.manual(type)
       if(type==='retry')syncSolo()
       if(type==='retry'||type==='start')pilot?.reset()
@@ -10057,21 +10381,7 @@ const drawRaider = (() => {
     request.catch(fallback)
   }
   function click(id){
-    if(U.overlay==='equipment'){
-      if(id==='resume')return modal('')
-      if(id==='gear0'||id==='gear1'){U.gearPage=+id.at(-1);fx('pop');return}
-      if(id.startsWith('equip-')){
-        const [,role,item]=id.split('-')
-        equip(role,item)
-      }
-      return
-    }
-    if(id==='equipment'&&gift&&!U.overlay&&S.phase==='prep'){
-      U.gearPage=0;U.gearSeenStars=U.seenStars
-      U.seenStars=S.stars
-      save()
-      return modal('equipment')
-    }
+    if(id==='equipment')return openEquipment('mouse')
     if(id==='showFilm'||id==='party'){
       release()
       if(id==='showFilm')gift.replay()
@@ -10129,7 +10439,7 @@ const drawRaider = (() => {
     if(!near)return flash('Подойди к своей постройке I или II уровня')
     if(action('improve',S.towers.indexOf(near),true))flash('Постройка усилена! Уровень '+near.level)
   }
-  function keyAction(key){
+  function keyAction(key,shift){
     if(key==='KeyF')return full()
     if(gift?.active)return gift.key(key)
     if(U.overlay==='difficulty'){
@@ -10137,8 +10447,9 @@ const drawRaider = (() => {
       if(key==='Escape'&&!U.mustChoose)modal('')
       return
     }
-    if(U.overlay==='equipment')return equipmentKey(key)
-    if(gift&&key==='KeyM'&&!U.overlay&&S.phase==='prep')return click('equipment')
+    if(U.overlay==='equipment')return equipmentKey(key,shift)
+    if(backFromEquipment?.by==='mouse'&&S.t<backFromEquipment.until&&['KeyM','Escape','KeyP','Enter'].includes(key))return
+    if(key==='KeyM')return openEquipment('keyboard')
     if(key==='KeyV'&&!ended())return modal(U.overlay==='intel'?'':'intel')
     if(key==='KeyH'&&!ended())return modal(U.overlay==='help'?'':'help')
     if(key==='Escape'||key==='KeyP'){
@@ -10150,22 +10461,25 @@ const drawRaider = (() => {
       if(key==='Enter')modal('')
       return
     }
+    if(key==='Enter'&&U.gift&&!U.solo&&S.phase==='prep'&&U.site!==null)
+      return flash('Брум выбирает · Esc закрыть стройку')
     if(key==='Enter')return click(ended()?S.phase==='won'?'again':'retry':'start')
     if(key==='KeyR'&&S.phase==='lost')return click('retry')
     if(ended())return
     if(S.phase==='battle'&&Fort.magnetTargets&&['KeyE','ShiftLeft','ShiftRight'].includes(key))
       return Fort.act(S,'magnet')&&coach?.success(S,'magnet')
     if(gift&&key==='KeyU'&&S.phase==='prep')return reinforce()
-    if(key==='KeyB')action('repair')
+    if(key==='KeyB')action('repair',undefined,true)
     if(key==='KeyC'&&S.phase==='prep')click('paint')
     if(['Digit1','Digit2','Digit3'].includes(key)||key==='Digit4'&&S.difficulty)
       buildNear(['wall','ice','gun','arc'][+key.at(-1)-1])
   }
   addEventListener('keydown',e=>{
     if(e.metaKey||e.ctrlKey||e.altKey||!ready)return
-    if(['Space','Enter','ArrowRight','ArrowUp','ArrowLeft','ArrowDown'].includes(e.code)||gift?.active&&e.code==='Tab')e.preventDefault()
+    const usesTab=gift?.active||U.overlay==='equipment'&&!U.solo
+    if(['Space','Enter','ArrowRight','ArrowUp','ArrowLeft','ArrowDown'].includes(e.code)||usesTab&&e.code==='Tab')e.preventDefault()
     if(e.repeat)return
-    audioReady();keys.add(e.code);keyAction(e.code);draw()
+    audioReady();keys.add(e.code);keyAction(e.code,e.shiftKey);draw()
   })
   addEventListener('keyup',e=>keys.delete(e.code))
   function position(e){
@@ -10183,7 +10497,10 @@ const drawRaider = (() => {
       draw()
       return
     }
-    if(e.button===2){
+    if(e.button===0&&!U.overlay&&priorBackButton())return
+    if(U.overlay==='equipment'){
+      if(e.button===0||e.button===2)equipmentClick(HUD.hit(I.aimX,I.aimY),e.button===2)
+    }else if(e.button===2){
       const dismiss=U.site!==null&&S.phase==='prep'
       U.site=null
       if(!dismiss&&!U.overlay&&!ended())action('shield')
@@ -10227,6 +10544,7 @@ const drawRaider = (() => {
       const controls=queuedShot?{...I,...queuedShot}:I
       const input=U.solo?pilot.step(S,1/60,{...controls},pilotAction):controls
       Fort.step(S,1/60,input)
+      if(U.orderNote&&S.t>=U.orderNote.until)delete U.orderNote
       queuedShot=null
       coach?.tick(S,U.solo)
       if(!quiet)for(const f of S.fx){
